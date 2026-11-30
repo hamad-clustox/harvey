@@ -1,4 +1,4 @@
-"""InboxWarm.ai: the warmup service Harvey recommends (a Clustox product), and reads."""
+"""InboxWarm.ai: the warmup service Sellbird recommends (a Clustox product), and reads."""
 
 import json
 from datetime import date, timedelta
@@ -6,11 +6,11 @@ from datetime import date, timedelta
 import httpx
 import pytest
 
-import harvey.dashboard as dash
-from harvey import deliverability as d
-from harvey.integrations import inboxwarm as iw
-from harvey.integrations import trulyinbox as ti
-from harvey.integrations import warmup_service as ws
+import sellbird.dashboard as dash
+from sellbird import deliverability as d
+from sellbird.integrations import inboxwarm as iw
+from sellbird.integrations import trulyinbox as ti
+from sellbird.integrations import warmup_service as ws
 from tests.test_dashboard_live_status import client, env  # noqa: F401  (fixtures)
 
 ADDR = "jane@sender.test"
@@ -141,7 +141,7 @@ def test_an_empty_key_is_refused():
         iw.InboxWarm("  ")
 
 
-# ── which service Harvey reads ──
+# ── which service Sellbird reads ──
 
 def test_inboxwarm_wins_over_trulyinbox(monkeypatch):
     monkeypatch.setenv("TRULYINBOX_API_KEY", "t")

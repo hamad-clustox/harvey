@@ -1,7 +1,7 @@
-"""Who may use the dashboard API (harvey/dashboard_auth.py).
+"""Who may use the dashboard API (sellbird/dashboard_auth.py).
 
 Everything here runs against throwaway paths: the token, .env, database and
-PID/log files are all redirected into tmp_path, and starting Harvey is
+PID/log files are all redirected into tmp_path, and starting Sellbird is
 stubbed. Covers: every route needs the token (enumerated, so a new route
 can't slip through), the public shell carries no data, Host/Origin/fetch
 metadata checks, cross-site "simple" requests, token storage, .env
@@ -27,8 +27,8 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.routing import Route
 
-import harvey.dashboard as dash
-from harvey import dashboard_auth as auth
+import sellbird.dashboard as dash
+from sellbird import dashboard_auth as auth
 
 POSIX = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes (Windows uses ACLs)")
 ORIGIN = "http://127.0.0.1:5555"
@@ -41,16 +41,19 @@ def env(tmp_path, monkeypatch):
     """Every path the dashboard writes, redirected; Popen stubbed."""
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
-    monkeypatch.setattr(dash, "DB_PATH", tmp_path / "data" / "harvey.db")
-    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "harvey.pid")
-    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "harvey.log")
+    monkeypatch.setattr(dash, "DB_PATH", tmp_path / "data" / "sellbird.db")
+    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "sellbird.pid")
+    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "sellbird.log")
     dash.token_store.configure(tmp_path / "data" / "dashboard-token")
+    monkeypatch.delenv("SELLBIRD_DASHBOARD_ORIGIN", raising=False)
+    monkeypatch.delenv("HARVEY_DASHBOARD_ORIGIN", raising=False)
+    monkeypatch.setattr(dash.public_origin, "host", None)
     spawned = []
 
     class NoPopen:
         def __init__(self, *a, **k):
             spawned.append(a)
-            raise AssertionError("Harvey must not be started by this request")
+            raise AssertionError("Sellbird must not be started by this request")
 
     monkeypatch.setattr(dash.subprocess, "Popen", NoPopen)
     return {"dir": tmp_path, "spawned": spawned, "token": dash.token_store.get()}
@@ -75,7 +78,16 @@ def _protected_requests():
     for route in dash.app.routes:
         if not isinstance(route, Route):
             continue
-        if route.path in ("/", "/static/{path:path}"):
+        if route.path in ("/", "/static/{path:path}", "/api/instance"):  # public by design
+            continue
+        # A one-use sign-in code is swapped here without a token, by design;
+        # its own refusals are in test_agent_pane_and_cards.
+        if route.path == "/api/pane/redeem":
+            continue
+        # A card's click carries a pass, not the token, and comes from the
+        # card's own origin, by design; it can only switch an open tab's page.
+        # Its refusals (bad origin, pass, page, rate) are in test_navigate.
+        if route.path == auth.CARD_NAV_PATH:
             continue
         path = re.sub(r"\{[^}]+\}", "x", route.path)
         for method in sorted(route.methods - {"HEAD"}):
@@ -118,7 +130,7 @@ def test_token_in_query_or_cookie_is_ignored(anon, env):
     tok = env["token"]
     for params in ({"token": tok}, {"t": tok}, {"access_token": tok}):
         assert anon.get("/api/companies", params=params).status_code == 401
-    for cookie in (f"token={tok}", f"harvey_token={tok}", f"Authorization=Bearer {tok}"):
+    for cookie in (f"token={tok}", f"sellbird_token={tok}", f"Authorization=Bearer {tok}"):
         assert anon.get("/api/companies", headers={"Cookie": cookie}).status_code == 401
 
 
@@ -160,7 +172,7 @@ def test_shell_is_public_but_carries_no_data_or_token(anon, env, path):
     assert r.status_code == 200
     assert env["token"] not in r.text
     assert r.headers["cache-control"] == "no-store"
-    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["referrer-policy"] == "same-origin"
     assert r.headers["x-frame-options"] == "DENY"
     assert r.headers["x-content-type-options"] == "nosniff"
     csp = r.headers["content-security-policy"]
@@ -172,7 +184,7 @@ def test_shell_has_no_token_bearing_links(anon):
     assert 'href="/api/' not in html
     assert "/static/auth.js" in html
     assert html.index("/static/auth.js") < html.index("/static/app.js")
-    assert '<meta name="referrer" content="no-referrer">' in html
+    assert '<meta name="referrer" content="same-origin">' in html
 
 
 def test_only_get_and_head_of_the_shell_are_public(anon):
@@ -189,7 +201,7 @@ def test_only_get_and_head_of_the_shell_are_public(anon):
     "127.0.0.1:abc", "127.0.0.1:99999", "127.0.0.1:", "[::1", "::1", "[127.0.0.1]",
     "127.1", "0.0.0.0", "0x7f000001", "2130706433", "192.168.1.10", "localhost:5555:1",
     "localhost:5555 ", "local%68ost", "[::1]x", "[fe80::1%25lo0]:5555",
-    # Zone IDs on loopback: ipaddress calls "::1%lo0" loopback, Harvey doesn't.
+    # Zone IDs on loopback: ipaddress calls "::1%lo0" loopback, Sellbird doesn't.
     "[::1%lo0]:5555", "[::1%lo0]", "[::1%25lo0]:5555", "[::1%1]", "[0:0:0:0:0:0:0:1%lo0]",
 ])
 def test_non_loopback_or_malformed_hosts_are_refused(env, host):
@@ -309,7 +321,7 @@ def test_cross_site_simple_requests_change_nothing(env, content_type):
     form: no custom headers, a CORS-safelisted content type."""
     body = json.dumps({"SMTP_HOST": "relay.example.test"})
     with TestClient(dash.app, base_url=ORIGIN) as c:
-        for path in ("/api/settings/env", "/api/harvey/start", "/api/outbox/approve-all",
+        for path in ("/api/settings/env", "/api/sellbird/start", "/api/outbox/approve-all",
                      "/api/sending/resume", "/api/signals/status"):
             r = c.post(path, content=body, headers={**CROSS_SITE, "Content-Type": content_type})
             assert r.status_code == 403
@@ -367,7 +379,7 @@ def test_imap_and_microsoft_settings_round_trip(authed):
     assert data["m365_authorized"] in (True, False)
 
 
-def test_a_port_harvey_cannot_parse_is_refused(authed):
+def test_a_port_sellbird_cannot_parse_is_refused(authed):
     r = authed.post("/api/settings/env", json={"IMAP_PORT": "993 SSL"})
     assert r.status_code == 400 and not dash.ENV_FILE.exists()
     assert authed.post("/api/settings/env", json={"IMAP_PORT": ""}).json()["success"]   # blank = default
@@ -396,7 +408,7 @@ def test_new_env_file_is_owner_only_whatever_the_umask(authed):
 
 @POSIX
 def test_existing_env_file_is_tightened_and_its_other_lines_kept(authed, env):
-    original = ("# Harvey settings\n"
+    original = ("# Sellbird settings\n"
                 "INSTANTLY_API_KEY=keep-me\n"
                 "\n"
                 "export SMTP_HOST=old.example.test\n"
@@ -407,7 +419,7 @@ def test_existing_env_file_is_tightened_and_its_other_lines_kept(authed, env):
     assert authed.post("/api/settings/env",
                        json={"SMTP_HOST": "new.example.test", "SMTP_PORT": 587}).json()["success"]
     text = dash.ENV_FILE.read_text()
-    assert text == ("# Harvey settings\n"
+    assert text == ("# Sellbird settings\n"
                     "INSTANTLY_API_KEY=keep-me\n"
                     "\n"
                     "SMTP_HOST=new.example.test\n"
@@ -697,7 +709,7 @@ def test_startup_fails_closed_without_a_usable_token(env, monkeypatch):
 
 
 def test_cli_dashboard_refuses_and_prints_links(env, monkeypatch, capsys):
-    import harvey.cli as cli
+    import sellbird.cli as cli
     import uvicorn
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
     args = type("A", (), {"host": "0.0.0.0", "port": 5555, "url": False})()
@@ -708,6 +720,85 @@ def test_cli_dashboard_refuses_and_prints_links(env, monkeypatch, capsys):
     args = type("A", (), {"host": "127.0.0.1", "port": 5555, "url": True})()
     cli.cmd_dashboard(args)
     assert capsys.readouterr().out.strip() == f"http://127.0.0.1:5555/#token={env['token']}"
+
+
+# ── Public origin (SELLBIRD_DASHBOARD_ORIGIN) ──
+
+PUBLIC = "dash.example.com"
+
+
+@pytest.mark.parametrize("value", [
+    "http://dash.example.com", "dash.example.com", "https://dash.example.com:8443",
+    "https://dash.example.com/path", "https://dash.example.com?x=1", "https://user@dash.example.com",
+    "https://127.0.0.1", "https://[::1]", "https://localhost", "https://10.0.0.5",
+    "https://dash.example.com#x", "https://-bad.example.com", "https://dash",
+])
+def test_malformed_public_origins_are_refused(env, monkeypatch, value):
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
+    monkeypatch.setenv("SELLBIRD_DASHBOARD_ORIGIN", value)
+    with pytest.raises(dash.DashboardSetupError, match="SELLBIRD_DASHBOARD_ORIGIN"):
+        dash.start_dashboard()
+    assert dash.public_origin.host is None
+
+
+def test_public_origin_is_read_from_env_file_and_printed(env, monkeypatch, capsys):
+    import uvicorn
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **k: calls.append(k))
+    dash.ENV_FILE.write_text(f"SELLBIRD_DASHBOARD_ORIGIN=https://{PUBLIC.upper()}/\n")
+    dash.start_dashboard()
+    out = capsys.readouterr().out
+    assert f"https://{PUBLIC}/#token={env['token']}" in out
+    assert calls[0]["host"] == "127.0.0.1"  # still binds loopback only
+
+
+def test_public_origin_accepts_only_its_exact_host_and_origin(env):
+    dash.public_origin.host = PUBLIC
+    bearer = {"Authorization": f"Bearer {env['token']}"}
+    with TestClient(dash.app, base_url=f"https://{PUBLIC}") as c:
+        same = {"Origin": f"https://{PUBLIC}", "Sec-Fetch-Site": "same-origin"}
+        assert c.get("/api/companies", headers={**bearer, **same}).status_code == 200
+        assert c.get("/api/companies", headers=bearer).status_code == 200
+        assert c.get("/").status_code == 200
+        # The token is still required through the public name.
+        assert c.get("/api/companies").status_code == 401
+        for origin in (f"http://{PUBLIC}", "https://evil.example", f"https://{PUBLIC}.evil.example"):
+            r = c.post("/api/sending/pause", headers={**bearer, "Origin": origin})
+            assert r.status_code == 403, origin
+        for host in (f"{PUBLIC}:443", f"{PUBLIC}:5555", f"x.{PUBLIC}", f"{PUBLIC}.evil.example"):
+            assert c.get("/api/companies", headers={**bearer, "Host": host}).status_code == 400
+    # Loopback keeps working alongside it, with its own origin.
+    with TestClient(dash.app, base_url=ORIGIN, headers=bearer) as c:
+        assert c.get("/api/companies", headers={"Origin": ORIGIN}).status_code == 200
+        assert c.get("/api/companies", headers={"Origin": f"https://{PUBLIC}"}).status_code == 403
+
+
+def test_public_host_is_refused_when_not_configured(env):
+    with TestClient(dash.app, base_url=f"https://{PUBLIC}") as c:
+        r = c.get("/api/companies", headers={"Authorization": f"Bearer {env['token']}"})
+        assert r.status_code == 400
+
+
+def test_the_old_harvey_name_in_env_still_works(env):
+    dash.ENV_FILE.write_text(f"HARVEY_DASHBOARD_ORIGIN=https://{PUBLIC}\n")
+    assert dash.configure_public_origin() == f"https://{PUBLIC}/#token={env['token']}"
+
+
+@pytest.mark.parametrize("path", [auth.CARD_NAV_PATH, auth.PANE_PATH])
+def test_the_agents_own_doors_stay_closed_on_the_public_name(env, path):
+    dash.public_origin.host = PUBLIC
+    with TestClient(dash.app, base_url=f"https://{PUBLIC}") as c:
+        r = c.post(path, json={}, headers={"Origin": f"https://{PUBLIC}"})
+        assert r.status_code == 403 and r.json()["error"] == "local_only"
+
+
+def test_cli_url_prints_the_public_link_too(env, monkeypatch, capsys):
+    import sellbird.cli as cli
+    monkeypatch.setenv("SELLBIRD_DASHBOARD_ORIGIN", f"https://{PUBLIC}")
+    cli.cmd_dashboard(type("A", (), {"host": "127.0.0.1", "port": 5555, "url": True})())
+    assert capsys.readouterr().out.split() == [f"http://127.0.0.1:5555/#token={env['token']}",
+                                               f"https://{PUBLIC}/#token={env['token']}"]
 
 
 def _free_port():
@@ -721,21 +812,21 @@ def _free_port():
 START = """
 import sys
 from pathlib import Path
-import harvey.dashboard as dash
+import sellbird.dashboard as dash
 work = Path(sys.argv[1])
 dash.ENV_FILE = work / ".env"
-dash.DB_PATH = work / "data" / "harvey.db"
-dash.PID_FILE = work / "data" / "harvey.pid"
-dash.LOG_FILE = work / "data" / "harvey.log"
+dash.DB_PATH = work / "data" / "sellbird.db"
+dash.PID_FILE = work / "data" / "sellbird.pid"
+dash.LOG_FILE = work / "data" / "sellbird.log"
 dash.token_store.configure(work / "data" / "dashboard-token")
-from harvey.cli import main
-sys.argv = ["harvey", "dashboard", "--port", sys.argv[2]]
+from sellbird.cli import main
+sys.argv = ["sellbird", "dashboard", "--port", sys.argv[2]]
 main()
 """
 
 
 def test_real_server_started_like_the_cli(tmp_path):
-    """uvicorn on a real loopback socket, started through `harvey dashboard`."""
+    """uvicorn on a real loopback socket, started through `sellbird dashboard`."""
     port = _free_port()
     script = tmp_path / "start.py"
     script.write_text(START)
@@ -869,6 +960,6 @@ def test_app_js_only_talks_to_the_api_through_authfetch():
     app = (WEB / "app.js").read_text(encoding="utf-8")
     assert re.findall(r"(?<![A-Za-z])fetch\(", app) == []
     assert "authFetch(" in app
-    assert "localStorage.setItem('harvey-dashboard" not in app
+    assert "localStorage.setItem('sellbird-dashboard" not in app
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert "downloadCsv('/api/export/prospects.csv'" in html

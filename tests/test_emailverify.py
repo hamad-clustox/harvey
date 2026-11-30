@@ -1,4 +1,4 @@
-"""EmailVerify.io: Harvey's default verifier, tried before the others."""
+"""EmailVerify.io: Sellbird's default verifier, tried before the others."""
 
 import os
 import tempfile
@@ -7,13 +7,13 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from harvey.integrations import email_finder as ef
-from harvey.integrations.email_finder import _status_from_verdict, find_email
+from sellbird.integrations import email_finder as ef
+from sellbird.integrations.email_finder import _status_from_verdict, find_email
 
 
 @pytest_asyncio.fixture
 async def state():
-    from harvey.state import StateManager
+    from sellbird.state import StateManager
     with tempfile.TemporaryDirectory() as tmpdir:
         sm = StateManager(os.path.join(tmpdir, "test.db"))
         await sm.init_db()

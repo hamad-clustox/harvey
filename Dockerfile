@@ -3,11 +3,12 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    SELLBIRD_HOME=/app
 
-# System deps (curl needed for the Claude CLI installer)
+# System deps (curl for the Claude CLI installer, libatomic1 for Playwright's Node)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates \
+    curl ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -20,31 +21,31 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
 # Match the checkout owner on Linux; remain non-root.
-ARG HARVEY_UID=1000
-ARG HARVEY_GID=1000
-RUN test "$HARVEY_UID" -gt 0 && test "$HARVEY_GID" -gt 0 \
-    && groupadd --gid "$HARVEY_GID" harvey \
-    && useradd --create-home --uid "$HARVEY_UID" --gid "$HARVEY_GID" harvey \
+ARG SELLBIRD_UID=1000
+ARG SELLBIRD_GID=1000
+RUN test "$SELLBIRD_UID" -gt 0 && test "$SELLBIRD_GID" -gt 0 \
+    && groupadd --gid "$SELLBIRD_GID" sellbird \
+    && useradd --create-home --uid "$SELLBIRD_UID" --gid "$SELLBIRD_GID" sellbird \
     && mkdir -p /app/data \
-    && chown -R harvey:harvey /app /ms-playwright
+    && chown -R sellbird:sellbird /app /ms-playwright
 
 # Copy project (config/prompts are typically bind-mounted over these at runtime)
-COPY --chown=harvey:harvey harvey/ harvey/
-COPY --chown=harvey:harvey prompts/ prompts/
-COPY --chown=harvey:harvey skills/ skills/
-COPY --chown=harvey:harvey harvey.yaml .
+COPY --chown=sellbird:sellbird sellbird/ sellbird/
+COPY --chown=sellbird:sellbird prompts/ prompts/
+COPY --chown=sellbird:sellbird skills/ skills/
+COPY --chown=sellbird:sellbird sellbird.yaml .
 
-USER harvey
-ENV PATH="/home/harvey/.local/bin:${PATH}"
+USER sellbird
+ENV PATH="/home/sellbird/.local/bin:${PATH}"
 
 # Claude Code CLI, installed as the runtime user so ~/.local/bin is correct.
 # Download separately so fetch failures cannot be hidden by a shell pipeline.
-# Fail the build if installation or Harvey's CLI isolation check fails.
+# Fail the build if installation or Sellbird's CLI isolation check fails.
 RUN installer="$(mktemp)" \
     && curl -fsSL https://claude.ai/install.sh -o "$installer" \
     && bash "$installer" \
     && rm "$installer" \
-    && python -c "from harvey.claude_runtime import check_cli; print(check_cli())"
+    && python -c "from sellbird.claude_runtime import check_cli; print(check_cli())"
 
 # Healthy = the dashboard is accepting connections on its loopback port. The
 # heartbeat loop is started from the dashboard on demand, so database activity
@@ -54,6 +55,6 @@ HEALTHCHECK --interval=1m --timeout=10s --start-period=1m --retries=3 \
 
 # WebUI first: `docker run` serves the dashboard; it starts/stops the
 # heartbeat loop itself. Any arguments replace the default command, so
-# `docker compose run --rm harvey setup` runs the setup wizard.
-ENTRYPOINT ["python", "-m", "harvey"]
+# `docker compose run --rm sellbird setup` runs the setup wizard.
+ENTRYPOINT ["python", "-m", "sellbird"]
 CMD ["dashboard"]
