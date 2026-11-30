@@ -3,11 +3,12 @@
 Runs the same steps as the first hand-run batch, with the hand filtering
 replaced by rules plus a Claude screen:
 
-1. Discover with TinyFish using the funding and hiring presets.
+1. Discover with TinyFish: the next slice of a rotating list of funding, hiring,
+   accelerator and YC searches, across many sectors and cities.
 2. Drop job boards, agencies, media, VCs and big companies (rules, then Claude).
 3. Read the remaining sites (free; plain HTTP, no Claude).
-4. Shortlist: a seed to Series B raise (at most $100M), or an open role that
-   matches icp.hiring_signals.
+4. Shortlist: a seed to Series B raise (at most $100M), an open engineering role,
+   or an accelerator or YC startup.
 5. Find decision makers on the shortlist and verify their emails.
 6. Remove testimonial contacts and support/sales inboxes.
 7. Draft first emails for verified addresses only. Drafts wait in the Outbox.
@@ -24,9 +25,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -38,18 +39,50 @@ from sellbird.agents import writer as writer_mod
 from sellbird.agents.scout import Scout
 from sellbird.brain import Brain
 from sellbird.collectors import profile as profile_mod
+from sellbird.collectors.discover import build_queries, run_discovery
 from sellbird.collectors.profile import profile_companies
 from sellbird.config import load_config, load_env
 from sellbird.state import StateManager
 
 DB = "data/sellbird.db"
 OUT = Path("data/automation")
-PRESETS = ("funding", "hiring")
+PHRASES_PER_RUN = 150            # 3 searches each; TinyFish allows 490 an hour
+CURSOR = OUT / "search-cursor.json"
+WAITING = "[batch:waiting]"      # shortlisted, contacts pass still to come
+CHECKS_PER_COMPANY = 3           # EmailVerify.io credits a company takes, about
 PARKED = "9999-12-31 00:00:00"   # backfill only revisits rows older than 14 days
 MAX_SHORTLIST = 40               # companies per batch that get a contacts pass
 SCREEN_CHUNK = 80
 PROFILE_WORKERS = 16
 MAX_RAISE_MUSD = 100
+
+# Searched on top of icp.industries, so the ICP itself stays short.
+SECTORS = (
+    "cybersecurity startup", "developer tools", "data infrastructure", "insurtech", "legaltech",
+    "HR tech", "martech", "adtech", "climate tech", "energy software", "construction tech",
+    "agritech", "biotech software", "gaming startup", "sports tech", "travel tech", "foodtech",
+    "govtech", "IoT platform", "robotics software", "payments startup", "lending platform",
+    "wealthtech", "telehealth", "mental health app", "clinical software", "fleet management software",
+    "freight tech", "retail tech", "vertical SaaS", "API platform", "workflow automation",
+    "AI agents", "computer vision", "proptech", "edtech", "property management software",
+    "mobile app startup", "creator economy", "compliance software",
+)
+CITIES = (
+    "San Francisco", "New York", "Austin", "Boston", "Seattle", "Los Angeles", "Chicago", "Denver",
+    "Miami", "Atlanta", "Dallas", "Houston", "San Diego", "Washington DC", "Philadelphia",
+    "Salt Lake City", "Raleigh", "Nashville", "Phoenix", "Minneapolis",
+    "London", "Manchester", "Edinburgh", "Cambridge UK", "Bristol",
+    "Toronto", "Vancouver", "Montreal", "Waterloo Ontario", "Calgary",
+    "Dubai", "Abu Dhabi", "Doha", "Riyadh",
+    "Sydney", "Melbourne", "Brisbane",
+    "Amsterdam", "Rotterdam", "Berlin", "Munich", "Hamburg", "Dublin", "Singapore",
+)
+CITY_SECTORS = ("startup", "SaaS", "AI startup", "fintech", "healthtech")
+# A HIRING_ROLE row also records "not hiring" (0) and stray link text such as
+# "Apply now", so the shortlist reads the role itself.
+ENGINEERING_ROLE = re.compile(
+    r"\b(engineer|developer|devops|software|full[- ]?stack|back[- ]?end|front[- ]?end|programmer|sre)\b",
+    re.IGNORECASE)
 
 log = logging.getLogger("clustox_batch")
 
@@ -86,6 +119,12 @@ def clean_industry(s: str) -> str:
     m = re.match(r'^(.+?) \("we raised"', s or "")
     if m:
         return f"{m[1]} (recent raise)"
+    m = re.match(r'^"backed by Y Combinator" (.+?) -site:', s or "")
+    if m:
+        return f"{m[1]} (YC)"
+    m = re.match(r'^(.+?) \("backed by ', s or "")
+    if m:
+        return f"{m[1]} (accelerator)"
     return s
 
 
@@ -98,23 +137,69 @@ def park(con, ids, why: str):
     con.commit()
 
 
-def discover() -> list[dict]:
-    """Run the searches and return only companies this run added."""
+def search_pool(config, cycle: int) -> list:
+    """Every search in one cycle, shuffled. Each cycle also draws a fresh
+    sample of role x sector x city, so a new cycle isn't the same list again."""
+    rng = random.Random(cycle)
+    roles = list(config.icp.hiring_signals)
+    sectors = list(dict.fromkeys([*config.icp.industries, *SECTORS]))
+
+    def build(preset, industries, cities=None, only_roles=None):
+        cfg = config.model_copy(deep=True)
+        cfg.icp.industries = list(industries)
+        if only_roles:
+            cfg.icp.hiring_signals = list(only_roles)
+        return build_queries(cfg, cities=list(cities) if cities else None, preset=preset)
+
+    pool = []
+    for preset in ("funding", "accelerator", "yc"):
+        pool += build(preset, sectors)
+    pool += build("funding", CITY_SECTORS, CITIES)
+    pool += build("hiring", sectors)
+    pool += build("hiring", ("startup",), CITIES)
+    for _ in range(300):
+        pool += build("hiring", (rng.choice(sectors),), (rng.choice(CITIES),), (rng.choice(roles),))
+    unique = list({q.keyword(): q for q in pool}.values())
+    rng.shuffle(unique)
+    return unique
+
+
+def read_cursor() -> tuple[int, int]:
+    try:
+        c = json.loads(CURSOR.read_text(encoding="utf-8"))
+        return int(c["cycle"]), int(c["next"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0, 0
+
+
+async def discover() -> list[dict]:
+    """Run the next searches; return every company no run has handled yet
+    (this run's, plus any an interrupted run left behind)."""
+    config = load_config()
+    cycle, start = read_cursor()
+    pool = search_pool(config, cycle)
+    if start >= len(pool):
+        cycle, start = cycle + 1, 0
+        pool = search_pool(config, cycle)
+    todo = pool[start:start + PHRASES_PER_RUN]
+    state = StateManager()
+    await state.init_db()
+    r = await run_discovery(state, config, "tinyfish", todo, max_spend=1.0)
+    log.info("discover cycle %d, searches %d-%d of %d: ran %d, %d results, %d new, %d known, "
+             "%d filtered, stopped %r, errors %d", cycle, start + 1, start + len(todo), len(pool),
+             r.queries_ran, r.found, r.new_companies, r.known_companies, r.junk, r.stopped,
+             len(r.errors))
+    for e in r.errors[:3]:
+        log.warning("discover error: %s", e[:200])
+    # Only move past searches that ran, so a stopped run picks up where it left off.
+    done = r.queries_ran - (1 if r.stopped and r.queries_ran else 0)
+    CURSOR.write_text(json.dumps({"cycle": cycle, "next": start + done}), encoding="utf-8")
     with db() as con:
-        known = {r[0] for r in con.execute("SELECT id FROM companies")}
-    for preset in PRESETS:
-        r = subprocess.run(
-            [sys.executable, "-m", "sellbird", "discover", "--provider", "tinyfish",
-             "--preset", preset, "--no-profile", "--max-spend", "1.00"],
-            capture_output=True, text=True, timeout=3600)
-        tail = [l for l in r.stdout.splitlines() if l.strip()][-6:]
-        log.info("discover %s (exit %s): %s", preset, r.returncode, " | ".join(tail))
-    with db() as con:
-        # New rows only, and never one a contacts pass has already looked at.
+        # Screened, parked and looked-up companies all have prospects_checked_at set.
         rows = [dict(r) for r in con.execute(
             "SELECT id, name, domain, source_url, industry FROM companies "
-            "WHERE domain != '' AND prospects_checked_at IS NULL")
-            if r["id"] not in known]
+            "WHERE domain != '' AND prospects_checked_at IS NULL "
+            "AND id NOT IN (SELECT company_id FROM prospects)")]
         for r in rows:
             label = clean_industry(r["industry"])
             if label != r["industry"]:
@@ -137,9 +222,11 @@ def rule_junk(row: dict) -> bool:
     return bool(m) and "/companies/" in (row.get("source_url") or "")
 
 
-async def claude_screen(brain: Brain, rows: list[dict]) -> set[str]:
-    """Return the domains Claude judges to be startups worth reading."""
+async def claude_screen(brain: Brain, rows: list[dict]) -> tuple[set[str], set[str]]:
+    """(domains worth reading, domains Claude judged). A chunk with no answer is
+    in neither, so the next run screens it again instead of losing it."""
     keep: set[str] = set()
+    judged: set[str] = set()
     for i in range(0, len(rows), SCREEN_CHUNK):
         chunk = rows[i:i + SCREEN_CHUNK]
         lines = "\n".join(
@@ -161,12 +248,17 @@ async def claude_screen(brain: Brain, rows: list[dict]) -> set[str]:
             'Answer as JSON: {"keep": ["domain", ...]}'
         )
         out = await brain.think_json(prompt, agent="scout", task="batch_screen")
-        got = out.get("keep", []) if isinstance(out, dict) else []
+        if not isinstance(out, dict) or not isinstance(out.get("keep"), list):
+            log.warning("screen chunk %d: no usable answer, left for the next run",
+                        i // SCREEN_CHUNK + 1)
+            continue
+        got = [d for d in out["keep"] if isinstance(d, str)]
         allowed = {r["domain"] for r in chunk}
+        judged |= allowed
         keep |= {d for d in got if d in allowed}
         log.info("screen chunk %d: kept %d of %d", i // SCREEN_CHUNK + 1,
                  len(allowed & set(got)), len(chunk))
-    return keep
+    return keep, judged
 
 
 async def read_sites(rows: list[dict]):
@@ -195,24 +287,63 @@ def raise_ok(text: str) -> bool:
 
 
 def shortlist(rows: list[dict]) -> list[dict]:
+    """Companies worth a contacts pass, best first."""
     picked = []
     with db() as con:
         for r in rows:
             obs = con.execute(
-                "SELECT signal_code, value_text FROM observations WHERE company_id = ?",
+                "SELECT signal_code, value_text, value_num FROM observations WHERE company_id = ?",
                 (r["id"],)).fetchall()
             funding = [o["value_text"] for o in obs
                        if o["signal_code"] == "FUNDING_ROUND" and (o["value_text"] or "").strip()]
-            hiring = sum(1 for o in obs if o["signal_code"] == "HIRING_ROLE")
+            hiring = any(o["signal_code"] == "HIRING_ROLE" and o["value_num"] != 0
+                         and ENGINEERING_ROLE.search(o["value_text"] or "") for o in obs)
+            backed = any(o["signal_code"] in ("ACCELERATOR", "YC_BACKED")
+                         and (o["value_num"] or 0) > 0 for o in obs)
             late = any(not raise_ok(f) for f in funding)
             good_raise = any(raise_ok(f) for f in funding)
             dm = sum(1 for o in obs if o["signal_code"] == "DECISION_MAKER_TITLE")
-            if late or not (good_raise or hiring):
+            if late or not (good_raise or hiring or backed):
                 continue
-            r["_rank"] = (2 if good_raise else 0) + (1 if hiring else 0) + min(dm, 3) / 10
+            r["_rank"] = 2 * good_raise + hiring + backed + min(dm, 3) / 10
             picked.append(r)
     picked.sort(key=lambda r: r["_rank"], reverse=True)
-    return picked[:MAX_SHORTLIST]
+    return picked
+
+
+def waiting_rows() -> list[dict]:
+    """Companies an earlier run shortlisted but didn't get to."""
+    with db() as con:
+        return [dict(r) for r in con.execute(
+            "SELECT id, name, domain, source_url, industry FROM companies "
+            "WHERE prospects_checked_at = ? AND notes LIKE ?", (PARKED, f"%{WAITING}%"))]
+
+
+def set_waiting(rows: list[dict], waiting: bool):
+    with db() as con:
+        for r in rows:
+            notes = (con.execute("SELECT notes FROM companies WHERE id = ?",
+                                 (r["id"],)).fetchone()[0] or "").replace(WAITING, "").strip()
+            con.execute("UPDATE companies SET notes = ?, prospects_checked_at = ? WHERE id = ?",
+                        (f"{notes} {WAITING}".strip() if waiting else notes, PARKED, r["id"]))
+        con.commit()
+
+
+def contact_limit() -> int:
+    """How many companies to look up now. A contact found with no verifier
+    credits stays a guess for good, so the rest wait for a top-up."""
+    key = load_env().emailverify_api_key
+    if not key:
+        return MAX_SHORTLIST
+    try:
+        r = httpx.get("https://app.emailverify.io/api/v2/check-account-balance",
+                      params={"key": key}, timeout=20)
+        credits = int(r.json().get("available_credits") or 0)
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        log.warning("EmailVerify.io balance unreadable; companies wait for the next run")
+        return 0
+    log.info("EmailVerify.io credits: %d", credits)
+    return min(MAX_SHORTLIST, credits // CHECKS_PER_COMPANY)
 
 
 async def find_contacts(rows: list[dict]) -> int:
@@ -292,32 +423,39 @@ async def main():
     t0 = time.time()
     summary = {"started": started}
 
-    rows = discover()
+    rows = await discover()
     summary["discovered"] = len(rows)
     junk = [r for r in rows if rule_junk(r)]
     rest = [r for r in rows if not rule_junk(r)]
     config = load_config()
     state = StateManager()
     await state.init_db()
-    keep = await claude_screen(Brain(state, config.brain), rest) if rest else set()
+    keep, judged = await claude_screen(Brain(state, config.brain), rest) if rest else (set(), set())
     kept = [r for r in rest if r["domain"] in keep]
     with db() as con:
         park(con, [r["id"] for r in junk], "rule-junk")
-        park(con, [r["id"] for r in rest if r["domain"] not in keep], "screened-out")
-    summary.update(rule_junk=len(junk), screened_out=len(rest) - len(kept), kept=len(kept))
+        park(con, [r["id"] for r in rest if r["domain"] in judged - keep], "screened-out")
+    out = len([r for r in rest if r["domain"] in judged - keep])
+    summary.update(rule_junk=len(junk), screened_out=out, kept=len(kept))
     log.info("screen: %d junk by rule, %d out by Claude, %d kept",
-             len(junk), len(rest) - len(kept), len(kept))
+             len(junk), out, len(kept))
 
     if kept:
         await read_sites(kept)
-    short = shortlist(kept)
+    fresh = shortlist(kept)
     with db() as con:
-        park(con, [r["id"] for r in kept if r["id"] not in {s["id"] for s in short}],
+        park(con, [r["id"] for r in kept if r["id"] not in {s["id"] for s in fresh}],
              "no-signal")
+    queue = shortlist(waiting_rows() + fresh)
+    short = queue[:contact_limit()]
+    set_waiting(queue, True)     # cleared below, once their contacts are looked up
+    summary["waiting"] = len(queue) - len(short)
+    summary["newly_shortlisted"] = len(fresh)
     summary["shortlisted"] = len(short)
     log.info("shortlist: %s", ", ".join(r["domain"] for r in short) or "none")
 
     summary["contacts_found"] = await find_contacts(short) if short else 0
+    set_waiting(short, False)
     summary["contacts_removed"] = drop_bad_contacts([r["id"] for r in short])
     with db() as con:
         ids = [r["id"] for r in short] or [""]
