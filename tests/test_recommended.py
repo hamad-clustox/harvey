@@ -94,7 +94,7 @@ def test_today_suggests_how_to_find_people_and_never_blocks(client):  # noqa: F8
     assert [j["name"] for j in step["recommend"]] == ["DataForSEO", "Hunter"]
     assert step["disclosure"] == rec.DISCLOSURE
     verifier = next(c for c in setup["checks"] if c["id"] == "verifier")
-    assert [j["name"] for j in verifier["recommend"]] == ["Reoon"]
+    assert [j["name"] for j in verifier["recommend"]] == ["EmailVerify.io"]
     assert client.post("/api/finding-choice").json()["success"]
     again = next(c for c in client.get("/api/setup-status").json()["checks"] if c["id"] == "find_sources")
     assert again["done"] is True
@@ -113,4 +113,5 @@ def test_the_command_prints_each_job_once(capsys):
     out = capsys.readouterr().out
     for name in rec.JOBS:
         assert rec.JOBS[name]["label"] in out
-    assert out.count("(affiliate link)") == len(rec.affiliates()) and rec.DISCLOSURE in out
+    # InboxWarm is recommended here, so the one affiliate (TrulyInbox) is not printed.
+    assert "(affiliate link)" not in out and rec.DISCLOSURE in out

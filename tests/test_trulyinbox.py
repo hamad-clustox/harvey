@@ -173,9 +173,10 @@ def _health(**kw):
     return ti.MailboxHealth(**base)
 
 
-def test_not_connected_recommends_trulyinbox_with_the_link():
+def test_not_connected_recommends_inboxwarm_with_the_link():
+    from sellbird.integrations.inboxwarm import SIGNUP_URL
     c = d.check_warmup_service(None, today=TODAY)
-    assert ti.AFFILIATE_URL in c.detail and "sellbird trulyinbox connect" in c.detail
+    assert SIGNUP_URL in c.detail and "sellbird inboxwarm connect" in c.detail
     assert c.status == d.INFO
 
 

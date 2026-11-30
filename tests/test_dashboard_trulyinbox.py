@@ -4,6 +4,7 @@ use another service. Either answer completes the step, so nobody is asked twice.
 import pytest
 
 import sellbird.dashboard as dash
+from sellbird.integrations import inboxwarm as iw
 from sellbird.integrations import trulyinbox as ti
 from tests.test_dashboard_live_status import client, env  # noqa: F401  (fixtures)
 
@@ -22,7 +23,7 @@ def _no_key(monkeypatch):
 def test_the_step_starts_open_with_the_link(client):
     step = _step(client)
     assert not step["done"] and step["required"]
-    assert step["link"] == ti.AFFILIATE_URL
+    assert step["link"] == iw.SIGNUP_URL
 
 
 def test_another_service_completes_the_step(client):
@@ -75,4 +76,4 @@ def test_connect_without_a_sending_address_is_refused(client, monkeypatch):
 def test_the_step_is_optional_on_instantly(client, monkeypatch):
     monkeypatch.setattr(dash, "_current_provider", lambda: "instantly")
     step = _step(client)
-    assert not step["required"] and step["link"] == ti.AFFILIATE_URL
+    assert not step["required"] and step["link"] == iw.SIGNUP_URL

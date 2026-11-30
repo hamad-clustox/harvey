@@ -84,7 +84,9 @@ async def _record_agent_request(method: str, path: str, status: int) -> None:
 
 # Innermost first: the guard (added next) sets the principal before this runs.
 app.add_middleware(agent_policy.AgentPolicy, is_off=_agent_is_off, record=_record_agent_request)
-app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store, panes=pane_sessions)
+public_origin = auth.PublicOrigin()
+app.add_middleware(auth.DashboardGuard, store=token_store, agent_store=agent_token_store,
+                   panes=pane_sessions, public=public_origin)
 
 
 class home_middleware:
@@ -251,7 +253,7 @@ _SETUP_FIX = {
     "venv": {"fix": "help", "fix_label": "How to install"},
     "env_file": {"fix": "settings", "fix_label": "Open Sending and keys"},
     "email_provider": {"fix": "settings", "fix_label": "Connect your email"},
-    "verifier": {"fix": "settings", "field": "reoon-key", "fix_label": "Add a key"},
+    "verifier": {"fix": "settings", "field": "emailverify-key", "fix_label": "Add a key"},
     "config": {"fix": "company", "field": "co-p-name", "fix_label": "Open Your company"},
     "product_trained": {"fix": "company", "fix_label": "Open Your company"},
     "linkedin": {"fix": "settings", "fix_label": "Open Sending and keys"},
@@ -318,12 +320,13 @@ async def get_setup_status():
 
     # 4. Email verification (needed for addresses to be sendable, not 'guess')
     from sellbird import recommended
-    verifier_set = _has("REOON_API_KEY") or _has("ZEROBOUNCE_API_KEY") or _has("HUNTER_API_KEY")
+    verifier_set = (_has("EMAILVERIFY_API_KEY") or _has("REOON_API_KEY")
+                    or _has("ZEROBOUNCE_API_KEY") or _has("HUNTER_API_KEY"))
     checks.append({
         "id": "verifier", "label": "Add a key for checking addresses",
         "done": verifier_set,
         "required": True,
-        "help": "Add a Reoon (free 600/mo), ZeroBounce, or Hunter key in Sending and keys. "
+        "help": "Add an EmailVerify.io key (or Reoon, ZeroBounce, Hunter) in Sending and keys. "
                 "Without one, found emails stay 'guess' and are never sent.",
         "recommend": [recommended.job("verify")],
         "disclosure": recommended.DISCLOSURE,
@@ -376,7 +379,8 @@ async def get_setup_status():
         "help": "Optional. For JavaScript-rendered website crawling during training.",
     })
 
-    # 9. Warmup service: TrulyInbox connected, or another service the user named
+    # 9. Warmup service: InboxWarm (or TrulyInbox) connected, or another service
+    from sellbird.integrations import inboxwarm as iw
     from sellbird.integrations import trulyinbox as ti
     try:
         state = _state()
@@ -384,19 +388,21 @@ async def get_setup_status():
         choice = await ti.get_choice(state)
     except Exception:
         choice = ""
-    if _has("TRULYINBOX_API_KEY"):
+    connected_to = ("InboxWarm" if _has("INBOXWARM_API_KEY")
+                    else "TrulyInbox" if _has("TRULYINBOX_API_KEY") else "")
+    if connected_to:
         choice = "connected"
     checks.append({
         "id": "warmup_service",
-        "label": {"connected": "Warmup: TrulyInbox connected",
+        "label": {"connected": f"Warmup: {connected_to or 'warmup service'} connected",
                   "other": "Warmup: your own warmup service"}.get(choice, "Warm up your mailbox"),
         "done": bool(choice),
         # Instantly warms its own accounts, so there it's a suggestion, not a step.
         "required": provider != "instantly",
         "help": ("A new mailbox needs 2-4 weeks of warmup before cold email, and warmup "
-                 "keeps it out of spam after that. We recommend TrulyInbox: connect it and "
+                 "keeps it out of spam after that. We recommend InboxWarm: connect it and "
                  "Sellbird shows whether your mailbox is warmed."),
-        "link": ti.AFFILIATE_URL,
+        "link": iw.SIGNUP_URL,
     })
 
     # 10. Finding businesses and people: free by default, with the one paid
@@ -476,8 +482,10 @@ async def get_suite():
 
         setup = await get_setup_status()
         sending_ready = isinstance(setup, dict) and setup.get("percent", 0) == 100
-        warmup = bool(await ti.get_choice(state)) or bool(os.getenv("TRULYINBOX_API_KEY", "").strip()) \
-            or bool((_read_env_file().get("TRULYINBOX_API_KEY") or "").strip())
+        saved = _read_env_file()
+        warmup = bool(await ti.get_choice(state)) or any(
+            (os.getenv(k, "") or saved.get(k) or "").strip()
+            for k in ("INBOXWARM_API_KEY", "TRULYINBOX_API_KEY"))
         companies = await count("SELECT COUNT(*) AS n FROM companies")
         campaigns = await count("SELECT COUNT(*) AS n FROM campaigns")
         codes = await state.get_signal_codes()
@@ -628,7 +636,7 @@ async def get_settings():
         "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
         "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
         "M365_CLIENT_ID", "M365_TENANT_ID",
-        "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY",
+        "EMAILVERIFY_API_KEY", "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY",
     ]
     for key in all_keys:
         if key not in env_vars:
@@ -665,6 +673,7 @@ async def get_settings():
         "m365_client_id": env_vars.get("M365_CLIENT_ID", ""),
         "m365_tenant_id": env_vars.get("M365_TENANT_ID", ""),
         "m365_authorized": (PROJECT_ROOT / "data" / "m365_token.json").is_file(),
+        "emailverify_api_key_set": is_set("EMAILVERIFY_API_KEY"),
         "reoon_api_key_set": is_set("REOON_API_KEY"),
         "zerobounce_api_key_set": is_set("ZEROBOUNCE_API_KEY"),
         "hunter_api_key_set": is_set("HUNTER_API_KEY"),
@@ -688,7 +697,7 @@ async def save_env_settings(request: Request):
                      "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD",
                      "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME", "IMAP_PASSWORD",
                      "M365_CLIENT_ID", "M365_TENANT_ID",
-                     "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:
+                     "EMAILVERIFY_API_KEY", "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "HUNTER_API_KEY"]:
             if key in data and data[key] is not None:
                 value = data[key]
                 if isinstance(value, bool) or not isinstance(value, (str, int, float)):
@@ -716,6 +725,46 @@ async def save_env_settings(request: Request):
                 if key in updates:
                     os.environ[key] = updates[key]
     return {"success": True}
+
+
+@app.post("/api/inboxwarm/connect")
+async def inboxwarm_connect(request: Request):
+    """Check an InboxWarm key against the sending mailbox, then save it to .env."""
+    from sellbird import deliverability as d
+    from sellbird.integrations import inboxwarm as iw
+    from sellbird.integrations import trulyinbox as ti
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    key = data.get("key") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key.strip() or len(key) > 512:
+        return JSONResponse({"success": False, "message": "Paste your InboxWarm API key."},
+                            status_code=400)
+    key = key.strip()
+    try:
+        from sellbird.config import load_config
+        config = load_config()
+        address, warmup = ti.sending_address(config), config.channels.email.warmup
+    except Exception:
+        address, warmup = "", None
+    if not address:
+        return JSONResponse({"success": False, "message": iw.NO_ADDRESS}, status_code=400)
+    try:
+        health = await iw.InboxWarm(key).mailbox_health(address)
+    except iw.InboxWarmError as e:
+        return JSONResponse({"success": False, "message": str(e)}, status_code=400)
+    async with _env_lock:
+        try:
+            _write_env_file({"INBOXWARM_API_KEY": key})
+        except Exception as e:
+            logger.warning("Failed to write .env: %s", e)
+            return {"success": False, "message": "Could not write .env file."}
+    state = _state()
+    await state.init_db()
+    await ti.set_choice(state, "connected")
+    return {"success": True,
+            "message": d.check_warmup_service(health, warmup, service=iw.NAME).detail}
 
 
 @app.post("/api/trulyinbox/connect")
@@ -4755,6 +4804,28 @@ def build_app(*, guard: Middleware | None = None, routers: Sequence[APIRouter] =
     return new
 
 
+def configure_public_origin() -> str | None:
+    """Read SELLBIRD_DASHBOARD_ORIGIN (environment, then .env) into the guard.
+
+    It names an https:// hostname that a tunnel on this machine (cloudflared,
+    for one) forwards to the loopback port. The server still binds loopback
+    only; put an access gate such as Cloudflare Access in front of the name.
+    Returns the public unlock link, or None when unset."""
+    # The old HARVEY_ name in .env still works, as Sellbird does for its own settings.
+    saved = _read_env_file()
+    value = (os.environ.get("SELLBIRD_DASHBOARD_ORIGIN") or saved.get("SELLBIRD_DASHBOARD_ORIGIN")
+             or os.environ.get("HARVEY_DASHBOARD_ORIGIN") or saved.get("HARVEY_DASHBOARD_ORIGIN") or "")
+    try:
+        public_origin.host = auth.parse_public_origin(value)
+    except ValueError as e:
+        public_origin.host = None
+        raise DashboardSetupError(f"SELLBIRD_DASHBOARD_ORIGIN {e}, for example "
+                                  "https://sellbird.example.com") from e
+    if public_origin.host is None:
+        return None
+    return f"https://{public_origin.host}/#token={token_store.get()}"
+
+
 def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
     """Start the dashboard server (loopback only, token required)."""
     import uvicorn
@@ -4762,10 +4833,14 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
     try:
         bind = _check_loopback_bind(host)
         url = dashboard_url(host, port)
+        public_url = configure_public_origin()
     except (DashboardSetupError, auth.TokenError) as e:
         raise DashboardSetupError(str(e)) from e
 
     print(f"\n  Sellbird Dashboard running. Open this link to unlock it:\n\n    {url}\n")
+    if public_url:
+        print(f"  Through {public_origin.host} (keep an access gate in front of it):\n\n"
+              f"    {public_url}\n")
     print(f"  The token is stored in {token_store.path} (owner-only). Keep the link")
     print("  private; anyone with it can use the dashboard. Press Ctrl+C to stop.\n")
     if os.name == "nt":

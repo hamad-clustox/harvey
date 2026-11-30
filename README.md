@@ -251,6 +251,10 @@ Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it cov
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release, and [follow @sellbirdagent on X](https://x.com/sellbirdagent) to hear about new ones first.
 
+## Clustox fork
+
+This fork adds three things to Sellbird: [EmailVerify.io](https://app.emailverify.io/api-setup) as the first address checker and [InboxWarm](https://inboxwarm.ai/) as the warmup service (both Clustox products; Sellbird's own choices stay as fallbacks), `SELLBIRD_DASHBOARD_ORIGIN` for serving the dashboard through an https proxy on the same machine, and `scripts/clustox_batch.py`, a scheduled prospecting batch.
+
 ## License
 
 Sellbird is licensed under the [GNU Affero General Public License v3.0](LICENSE). Harvey releases up to 0.3.x were released under MIT, and that code keeps its MIT notice in [NOTICE](NOTICE).

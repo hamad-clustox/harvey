@@ -291,6 +291,38 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+_DNS_NAME_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def parse_public_origin(value: str) -> str | None:
+    """The public hostname from ``https://<name>``, None when unset.
+
+    Only a bare https origin with a DNS name is accepted: no port, path,
+    query, user info, IP literal or loopback name. Anything else raises
+    ValueError, so a typo locks the dashboard to loopback instead of
+    loosening it."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    prefix = "https://"
+    if not value.lower().startswith(prefix):
+        raise ValueError("must start with https://")
+    name = value[len(prefix):].rstrip("/").lower()
+    if not _DNS_NAME_RE.fullmatch(name):
+        raise ValueError("must be https:// followed by a hostname only "
+                         "(no port, path or IP address)")
+    if is_loopback(name):
+        raise ValueError("must be a public hostname, not localhost")
+    return name
+
+
+class PublicOrigin:
+    """The operator's public hostname for the dashboard, or None (loopback only)."""
+
+    def __init__(self):
+        self.host: str | None = None
+
+
 # ── Sign-in links for the agent's browser pane ──
 #
 # The coding agent can open the dashboard in its app's built-in browser pane
@@ -453,7 +485,8 @@ class DashboardGuard:
     request, and the security headers to every response."""
 
     def __init__(self, app, store: TokenStore, agent_store: TokenStore | None = None,
-                 panes: PaneSessions | None = None):
+                 panes: PaneSessions | None = None, public: PublicOrigin | None = None):
+        self.public = public or PublicOrigin()
         self.app = app
         self.store = store
         self.agent_store = agent_store
@@ -497,10 +530,17 @@ class DashboardGuard:
         # 1. Host, before anything else.
         hosts = headers.get("host", [])
         host = parse_host(hosts[0]) if len(hosts) == 1 else None
-        if host is None or not is_loopback(host):
+        host_header = hosts[0].lower() if len(hosts) == 1 else ""
+        public_host = self.public.host
+        via_public = public_host is not None and host_header == public_host
+        if host is None or not (is_loopback(host) or via_public):
             return await deny(400, "bad_host",
                               "This dashboard only answers to localhost / 127.0.0.1.")
-        host_header = hosts[0].lower()
+        expected_origin = f"https://{public_host}" if via_public else f"http://{host_header}"
+
+        # The agent's own doors (card clicks, pane sign-in) are for this machine only.
+        if via_public and path in (CARD_NAV_PATH, PANE_PATH):
+            return await deny(403, "local_only", "This only works on the machine Sellbird runs on.")
 
         # A card's click (CARD_NAV_PATH): its own rules, a pass in the body
         # instead of a token. Nothing else is reachable this way.
@@ -530,7 +570,7 @@ class DashboardGuard:
                       and headers.get("sec-fetch-mode", [""])[0] == "navigate"
                       and headers.get("sec-fetch-dest", [""])[0] == "document")
         origins = headers.get("origin", [])
-        if origins and (len(origins) != 1 or origins[0].lower() != f"http://{host_header}"):
+        if origins and (len(origins) != 1 or origins[0].lower() != expected_origin):
             if not navigation:
                 return await deny(403, "cross_origin", "Cross-origin requests are refused.")
         site = headers.get("sec-fetch-site", [])

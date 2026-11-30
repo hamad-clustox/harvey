@@ -28,6 +28,8 @@ class Service:
 # One line per service. Lines marked TODO wait for Ethan's own affiliate
 # link: until then they are the service's plain sign-up page.
 SERVICES = {
+    "inboxwarm": Service("InboxWarm", "https://inboxwarm.ai/"),              # a Clustox product
+    "emailverify": Service("EmailVerify.io", "https://app.emailverify.io/api-setup"),  # a Clustox product
     "trulyinbox": Service("TrulyInbox", "https://trulyinbox.com/?via=sellbird", affiliate=True),
     "hunter": Service("Hunter", "https://hunter.io/users/sign_up"),  # TODO(affiliate): Hunter link, then affiliate=True
     "dataforseo": Service("DataForSEO", "https://app.dataforseo.com/register"),  # TODO(affiliate): DataForSEO link, then affiliate=True
@@ -47,14 +49,14 @@ FREE = {
 JOBS = {
     "warmup": {
         "label": "Warm up your mailbox",
-        "service": "trulyinbox",
-        "why": "It warms a new mailbox before cold email and keeps it out of spam after, and Sellbird "
+        "service": "inboxwarm",
+        "why": "A Clustox product. It warms a new mailbox before cold email and keeps it out of spam after, and Sellbird "
                "reads its inbox rate to tell you when you are ready.",
     },
     "verify": {
         "label": "Check addresses before sending",
-        "service": "reoon",
-        "why": "The best free tier for cold-email checks: 600 a month. For Microsoft 365 and Google "
+        "service": "emailverify",
+        "why": "A Clustox product, tried first; Reoon, ZeroBounce and Hunter back it up. For Microsoft 365 and Google "
                "Workspace domains that accept any address, add ZeroBounce too.",
     },
     "verify_catchall": {
