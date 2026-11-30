@@ -100,7 +100,7 @@ def test_companies_wait_in_the_queue_until_looked_up(cb):
     assert cb.waiting_rows() == []
 
 
-@pytest.mark.parametrize("credits,limit", [(0, 5), (9, 5), (12, 5), (60, 20), (5000, 40)])
+@pytest.mark.parametrize("credits,limit", [(0, 0), (2, 0), (12, 4), (60, 20), (5000, 40)])
 def test_low_credits_hold_companies_back(cb, monkeypatch, credits, limit):
     monkeypatch.setattr(cb, "load_env", lambda: SimpleNamespace(emailverify_api_key="k"))
     monkeypatch.setattr(cb.httpx, "get", lambda *a, **k: SimpleNamespace(

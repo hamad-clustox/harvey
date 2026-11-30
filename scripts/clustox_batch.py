@@ -49,8 +49,7 @@ OUT = Path("data/automation")
 PHRASES_PER_RUN = 150            # 3 searches each; TinyFish allows 490 an hour
 CURSOR = OUT / "search-cursor.json"
 WAITING = "[batch:waiting]"      # shortlisted, contacts pass still to come
-LOW_CREDITS = 10                 # below this, EmailVerify.io can't cover a batch
-LOW_CREDIT_SHORTLIST = 5         # companies a run may try on the fallback verifiers
+CHECKS_PER_COMPANY = 3           # EmailVerify.io credits a company takes, about
 PARKED = "9999-12-31 00:00:00"   # backfill only revisits rows older than 14 days
 MAX_SHORTLIST = 40               # companies per batch that get a contacts pass
 SCREEN_CHUNK = 80
@@ -341,12 +340,10 @@ def contact_limit() -> int:
                       params={"key": key}, timeout=20)
         credits = int(r.json().get("available_credits") or 0)
     except (httpx.HTTPError, ValueError, AttributeError, TypeError):
-        log.warning("EmailVerify.io balance unreadable; using the fallback limit")
-        return LOW_CREDIT_SHORTLIST
+        log.warning("EmailVerify.io balance unreadable; companies wait for the next run")
+        return 0
     log.info("EmailVerify.io credits: %d", credits)
-    # About 3 checks a company, so a batch can't outrun the credits.
-    return min(MAX_SHORTLIST, max(LOW_CREDIT_SHORTLIST, credits // 3)) if credits >= LOW_CREDITS \
-        else LOW_CREDIT_SHORTLIST
+    return min(MAX_SHORTLIST, credits // CHECKS_PER_COMPANY)
 
 
 async def find_contacts(rows: list[dict]) -> int:
