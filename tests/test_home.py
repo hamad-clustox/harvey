@@ -371,10 +371,14 @@ async def test_setup_status_venv_check_is_done_outside_a_checkout(tmp_path, monk
         return next(c for c in checks if c["id"] == "venv")["done"]
 
     monkeypatch.setattr(dash, "PACKAGE_ROOT", tmp_path / "site-packages")
+    monkeypatch.setattr(dash, "DOCKER_MARKER", tmp_path / "dockerenv")
     assert await venv_done() is True
     checkout = _make_checkout(tmp_path / "repo")
     monkeypatch.setattr(dash, "PACKAGE_ROOT", checkout)
     assert await venv_done() is False
+    (tmp_path / "dockerenv").touch()      # the Docker image has no venv, and needs none
+    assert await venv_done() is True
+    (tmp_path / "dockerenv").unlink()
     (checkout / ".venv").mkdir()
     assert await venv_done() is True
 
