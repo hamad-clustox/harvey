@@ -264,6 +264,9 @@ _SETUP_FIX = {
 }
 
 
+DOCKER_MARKER = Path("/.dockerenv")      # Docker puts this in every container
+
+
 @app.get("/api/setup-status")
 async def get_setup_status():
     """Check what's configured and what still needs setup."""
@@ -272,8 +275,9 @@ async def get_setup_status():
     # 1. Venv
     checks.append({
         "id": "venv", "label": "Install Sellbird",
-        # An installed app (pipx) has no checkout venv to make.
-        "done": (not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir(),
+        # An installed app (pipx) has no checkout venv to make, nor does the Docker image.
+        "done": (not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir()
+        or DOCKER_MARKER.exists(),
         "required": True,
         "help": "Run: python3 -m venv .venv && source .venv/bin/activate && pip install -e .",
     })
