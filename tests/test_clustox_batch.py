@@ -21,7 +21,7 @@ def cb(tmp_path, monkeypatch):
     con = sqlite3.connect(path)
     con.executescript("""
         CREATE TABLE companies (id TEXT, name TEXT, domain TEXT, source_url TEXT, industry TEXT,
-                                notes TEXT DEFAULT '', prospects_checked_at TEXT);
+                                notes TEXT DEFAULT '', prospects_checked_at TEXT, location TEXT);
         CREATE TABLE prospects (id TEXT, company_id TEXT);
         CREATE TABLE observations (company_id TEXT, signal_code TEXT, value_text TEXT, value_num REAL);
     """)
