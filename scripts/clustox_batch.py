@@ -44,6 +44,9 @@ from sellbird.collectors.profile import profile_companies
 from sellbird.config import load_config, load_env
 from sellbird.state import StateManager
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clustox_locations import find_locations  # noqa: E402
+
 DB = "data/sellbird.db"
 OUT = Path("data/automation")
 PHRASES_PER_RUN = 150            # 3 searches each; TinyFish allows 490 an hour
@@ -205,6 +208,9 @@ async def discover() -> list[dict]:
             if label != r["industry"]:
                 con.execute("UPDATE companies SET industry = ? WHERE id = ?", (label, r["id"]))
             r["industry"] = label
+            # Discovery saves the city searched, which isn't where the company is.
+            con.execute("UPDATE companies SET location = '' WHERE id = ? AND location IN "
+                        f"({','.join('?' * len(CITIES))})", (r["id"], *CITIES))
         con.commit()
     return rows
 
@@ -371,6 +377,23 @@ async def find_contacts(rows: list[dict]) -> int:
     return total
 
 
+async def save_locations(rows: list[dict]) -> int:
+    """Store where each company is, for sending hours in its time zone."""
+    with db() as con:
+        todo = {r["domain"]: r["id"] for r in rows if not (con.execute(
+            "SELECT location FROM companies WHERE id = ?", (r["id"],)).fetchone()[0] or "").strip()}
+    if not todo:
+        return 0
+    state = StateManager()
+    await state.init_db()
+    found = await find_locations(Brain(state, load_config().brain), list(todo))
+    with db() as con:
+        for d, location in found.items():
+            con.execute("UPDATE companies SET location = ? WHERE id = ?", (location, todo[d]))
+        con.commit()
+    return len(found)
+
+
 def drop_bad_contacts(company_ids: list[str]) -> int:
     """Remove testimonials scraped from sites, and inboxes nobody buys from."""
     if not company_ids:
@@ -456,6 +479,10 @@ async def main():
 
     summary["contacts_found"] = await find_contacts(short) if short else 0
     set_waiting(short, False)
+    try:
+        summary["locations"] = await save_locations(short) if short else 0
+    except Exception as e:  # a nicety: never costs the batch its drafts
+        log.warning("locations failed: %s", e)
     summary["contacts_removed"] = drop_bad_contacts([r["id"] for r in short])
     with db() as con:
         ids = [r["id"] for r in short] or [""]
